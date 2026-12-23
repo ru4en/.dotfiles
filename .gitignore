@@ -1,1 +1,2 @@
-nvim
+*/__pycache__/*
+*.pyc
