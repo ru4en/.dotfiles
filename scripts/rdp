@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""rdp - FreeRDP wrapper with optional SSH tunnel. Config: rdp.toml next to this file."""
+import argparse
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+CONFIG_PATH = Path(__file__).resolve().with_name("rdp.toml")
+CLIENTS = ("sdl-freerdp", "sdl3-freerdp", "xfreerdp3", "xfreerdp", "wlfreerdp3", "wlfreerdp")
+MODES = {
+    "safe":   ["/gfx:progressive", "/gdi:sw"],
+    "rfx":    ["/gfx:RFX", "/gdi:sw"],
+    "avc":    ["/gfx:AVC420", "/gdi:sw"],
+    "legacy": ["-gfx", "/gdi:sw"],
+    "fast":   ["/gfx", "/gdi:hw"],
+}
+
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def wait_for_port(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            sys.exit("SSH tunnel exited early (check ssh access to the host).")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.2)
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.1)
+    sys.exit(f"Timed out waiting for SSH tunnel on 127.0.0.1:{port}.")
+
+
+def pick_client(requested: str | None) -> str:
+    order = []
+    if requested and not requested.startswith("wlfreerdp"):
+        order.append(requested)
+    order.extend(CLIENTS)
+    if requested and requested.startswith("wlfreerdp"):
+        print(f"note: ignoring '{requested}' (draws desktop but not app windows); use --client to force it", file=sys.stderr)
+    for c in order:
+        if shutil.which(c):
+            return c
+    sys.exit("No FreeRDP client found. Install freerdp (sdl-freerdp / xfreerdp).")
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="RDP via FreeRDP with optional SSH tunnel")
+    p.add_argument("host", nargs="?", help="host name from rdp.toml or a hostname")
+    p.add_argument("-m", "--mode", choices=sorted(MODES), help="graphics mode (default: safe)")
+    p.add_argument("-c", "--client", help="force a specific FreeRDP binary")
+    p.add_argument("-n", "--dry-run", action="store_true", help="print the command and exit")
+    p.add_argument("-v", "--verbose", action="store_true", help="FreeRDP debug logging")
+    p.add_argument("--no-tunnel", action="store_true", help="connect directly, no SSH tunnel")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if not CONFIG_PATH.exists():
+        sys.exit(f"Missing config file: {CONFIG_PATH}")
+    with CONFIG_PATH.open("rb") as f:
+        config = tomllib.load(f)
+
+    defaults = config.get("defaults", {})
+    hosts = config.get("hosts", {})
+    target = args.host or next(iter(hosts), None)
+    if not target:
+        sys.exit("No host given and none defined in rdp.toml.")
+
+    cfg = {**defaults, **hosts.get(target, {"hostname": target})}
+    if "gfx" in cfg:
+        print("note: 'gfx' in rdp.toml is ignored; use mode = safe|avc|legacy|fast", file=sys.stderr)
+
+    hostname = cfg.get("hostname", target)
+    user = cfg.get("user", os.environ.get("USER", "ru4en"))
+    domain = cfg.get("domain", ".")
+    remote_port = int(cfg.get("remote_port", 3389))
+    use_tunnel = bool(cfg.get("ssh_tunnel", True)) and not args.no_tunnel
+    unlock_session = cfg.get("unlock_session")
+    mode = args.mode or str(cfg.get("mode", "safe")).lower()
+    if mode not in MODES:
+        sys.exit(f"Unknown mode '{mode}'. Choose from: {', '.join(sorted(MODES))}")
+    client = args.client or pick_client(str(cfg.get("client", "")).strip() or None)
+
+    tunnel = None
+
+    def stop_tunnel(*_a) -> None:
+        nonlocal tunnel
+        if tunnel is not None and tunnel.poll() is None:
+            tunnel.terminate()
+            try:
+                tunnel.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                tunnel.kill()
+                tunnel.wait(timeout=2)
+        tunnel = None
+
+    def on_signal(signum, _f) -> None:
+        stop_tunnel()
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    def build_cmd(host: str, port: int) -> list[str]:
+        cmd = [
+            client, f"/v:{host}", f"/port:{port}", f"/u:{user}", f"/d:{domain}",
+            f"/network:{cfg.get('network', 'lan')}", f"/cert:{cfg.get('cert', 'tofu')}",
+            "-wallpaper", "-themes", "-fonts",
+        ]
+        cmd += MODES[mode]
+        if cfg.get("fullscreen", False):
+            cmd.append("/f")
+        if cfg.get("dynamic_resolution", False):
+            cmd.append("/dynamic-resolution")
+        cmd.append("+clipboard" if cfg.get("clipboard", False) else "-clipboard")
+        cmd += [str(a) for a in cfg.get("extra_args", [])]
+        if args.verbose:
+            cmd.append("/log-level:DEBUG")
+        return cmd
+
+    if args.dry_run:
+        h, port = ("127.0.0.1", "<tunnel-port>") if use_tunnel else (hostname, remote_port)
+        print(f"mode={mode} client={client}")
+        print(" ".join(build_cmd(h, port)))
+        return
+
+    try:
+        if unlock_session:
+            subprocess.run(["ssh", f"{user}@{hostname}", "loginctl unlock-sessions"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if unlock_session:
+            time.sleep(2)
+        if use_tunnel:
+            local = find_free_port()
+            tunnel = subprocess.Popen(
+                ["ssh", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
+                 "-o", "ServerAliveCountMax=3", "-L", f"127.0.0.1:{local}:127.0.0.1:{remote_port}",
+                 "-N", f"{user}@{hostname}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            wait_for_port(local, tunnel)
+            host, port = "127.0.0.1", local
+        else:
+            host, port = hostname, remote_port
+        sys.exit(subprocess.run(build_cmd(host, port)).returncode)
+    finally:
+        stop_tunnel()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,24 @@
+[defaults]
+client = "wlfreerdp"
+user = "ru4en"
+domain = "."
+remote_port = 3389
+ssh_tunnel = true
+fullscreen = false
+dynamic_resolution = false
+gfx = "RFX"
+network = "lan"
+clipboard = false
+cert = "tofu"
+
+[hosts.kali]
+hostname = "10.4.4.8"
+user = "ru4en"
+ssh_tunnel = true
+unlock_session = "3"
+
+[hosts.whampire]
+hostname = "10.4.4.8"
+user = "ru4en"
+ssh_tunnel = true
+unlock_session = "3"

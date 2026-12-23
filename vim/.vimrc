@@ -199,14 +199,18 @@ nnoremap <silent> <C-s> :call spelunker#correct_from_list()<CR>
 nnoremap <silent> <C-a> :call spelunker#check()<CR>
 
 " Vim key mappings
-nnoremap <C-p> :NERDTreeToggle<CR>     " Open/close file explorer
+" Vim key mappings (Safe versions)
+nnoremap <C-p> :NERDTreeToggle<CR>      " Open/close file explorer
 nnoremap <C-f> :Rg<Space>               " Search files using ripgrep
-nnoremap <C-s> :w<CR>                   " Save file
-nnoremap <C-q> :q<CR>                   " Close file
-nnoremap <C-z> :undo<CR>                " Undo
-nnoremap <C-y> :redo<CR>                " Redo
-nnoremap <C-c> "+y                     " Copy to system clipboard
-nnoremap <C-v> "+p                     " Paste from system clipboard
+
+" These mappings use empty(&buftype) to ensure they only run in normal file buffers.
+" If a popover (like fzf or NERDTree) is focused, pressing these keys will safely do nothing.
+nnoremap <expr> <C-s> empty(&buftype) ? ":silent! update\<CR>" : ""
+nnoremap <expr> <C-q> empty(&buftype) ? ":q\<CR>" : ""
+nnoremap <expr> <C-z> empty(&buftype) ? ":undo\<CR>" : ""
+nnoremap <expr> <C-y> empty(&buftype) ? ":redo\<CR>" : ""
+nnoremap <expr> <C-c> empty(&buftype) ? '"+y' : ""
+nnoremap <expr> <C-v> empty(&buftype) ? '"+p' : ""
 
 highlight SpelunkerSpellBad cterm=underline ctermfg=247 gui=underline guifg=#ff0000
 highlight SpelunkerComplexOrCompoundWord cterm=underline ctermfg=NONE gui=underline guifg=NONE
@@ -221,4 +225,5 @@ cnoreabbrev Q q
 
 let g:ycm_min_num_of_chars_for_completion = 1
 
-
+" Tell fzf to use ripgrep and explicitly ignore .venv directories
+let $FZF_DEFAULT_COMMAND = 'rg --files --hidden --glob "!.venv/*" --glob "!.git/*"'

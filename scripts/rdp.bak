@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+
+CONFIG_PATH = Path(__file__).resolve().with_name("rdp.toml")
+
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def wait_for_port(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            sys.exit("SSH tunnel exited early.")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.2)
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.1)
+    sys.exit(f"Timed out waiting for SSH tunnel on 127.0.0.1:{port}.")
+
+
+def main() -> None:
+    if not CONFIG_PATH.exists():
+        sys.exit(f"Missing config file: {CONFIG_PATH}")
+
+    with CONFIG_PATH.open("rb") as f:
+        config = tomllib.load(f)
+
+    defaults = config.get("defaults", {})
+    hosts = config.get("hosts", {})
+
+    target_name = sys.argv[1] if len(sys.argv) > 1 else next(iter(hosts), None)
+    if not target_name:
+        sys.exit("No target host specified and no hosts defined in rdp.toml.")
+
+    host_cfg = {**defaults, **hosts.get(target_name, {"hostname": target_name})}
+    hostname = host_cfg.get("hostname", target_name)
+    user = host_cfg.get("user", os.environ.get("USER", "ru4en"))
+    domain = host_cfg.get("domain", ".")
+    remote_port = int(host_cfg.get("remote_port", 3389))
+    use_tunnel = bool(host_cfg.get("ssh_tunnel", True))
+    unlock_session = host_cfg.get("unlock_session")
+    requested_client = str(host_cfg.get("client", "sdl-freerdp")).strip()
+    client_bin = next(
+        (c for c in (requested_client, "sdl-freerdp", "sdl3-freerdp", "xfreerdp3", "xfreerdp") if shutil.which(c)),
+        None,
+    )
+    if client_bin is None:
+        sys.exit("No FreeRDP client found.")
+
+    tunnel_proc = None
+
+    def stop_tunnel(*_args) -> None:
+        nonlocal tunnel_proc
+        if tunnel_proc is not None and tunnel_proc.poll() is None:
+            tunnel_proc.terminate()
+            try:
+                tunnel_proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                tunnel_proc.kill()
+                tunnel_proc.wait(timeout=2)
+        tunnel_proc = None
+
+    def handle_signal(signum, _frame) -> None:
+        stop_tunnel()
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    try:
+        if unlock_session:
+            subprocess.run(
+                ["ssh", f"{user}@{hostname}", f"loginctl unlock-session {unlock_session}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+        if use_tunnel:
+            local_port = find_free_port()
+            tunnel_proc = subprocess.Popen(
+                [
+                    "ssh",
+                    "-o",
+                    "ExitOnForwardFailure=yes",
+                    "-o",
+                    "ServerAliveInterval=15",
+                    "-o",
+                    "ServerAliveCountMax=3",
+                    "-L",
+                    f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+                    "-N",
+                    f"{user}@{hostname}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            wait_for_port(local_port, tunnel_proc)
+            connect_host = "127.0.0.1"
+            connect_port = local_port
+        else:
+            connect_host = hostname
+            connect_port = remote_port
+
+        cmd = [
+            client_bin,
+            f"/v:{connect_host}",
+            f"/port:{connect_port}",
+            f"/u:{user}",
+            f"/d:{domain}",
+            f"/network:{host_cfg.get('network', 'lan')}",
+            f"/cert:{host_cfg.get('cert', 'tofu')}",
+            "-wallpaper",
+            "-themes",
+            "-fonts",
+        ]
+
+        gfx = str(host_cfg.get("gfx", "rfx")).strip()
+        if gfx.lower() in ("false", "off", "none"):
+            cmd.append("-gfx")
+        elif gfx.lower() in ("", "true", "on"):
+            cmd.append("/gfx")
+        else:
+            cmd.append(f"/gfx:{gfx}")
+        cmd.append(f"/gdi:{host_cfg.get('gdi', 'sw')}")
+        cmd.extend(str(a) for a in host_cfg.get("extra_args", []))
+
+        if host_cfg.get("fullscreen", False):
+            cmd.append("/f")
+        if host_cfg.get("dynamic_resolution", False):
+            cmd.append("/dynamic-resolution")
+        if host_cfg.get("clipboard", False):
+            cmd.append("/clipboard")
+
+        result = subprocess.run(cmd)
+        sys.exit(result.returncode)
+    finally:
+        stop_tunnel()
+
+
+if __name__ == "__main__":
+    main()

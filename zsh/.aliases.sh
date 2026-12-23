@@ -95,8 +95,8 @@ alias please='sudo !!'
 alias vim='vim -p'
 
 # Bat
-alias car='batcat'
-alias cat='batcat --style=plain' 
+alias car='bat'
+alias cat='bat --style=plain' 
 
 # Disk Usage
 alias du='du -h'
@@ -106,3 +106,6 @@ alias ccp='xclip -selection clipboard <'
 
 # python venv
 alias 'activate'='source .venv/bin/activate'
+
+# random passowrd gen
+alias 'password-gen'='openssl rand -base64 32 | wl-copy'
